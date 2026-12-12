@@ -1,0 +1,4 @@
+[submodule "Android"]
+	path = Android
+	url = https://github.com/PadraicMCE/SyncRecord_fdroid.git
+	branch = main

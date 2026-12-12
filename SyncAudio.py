@@ -1,187 +1,140 @@
-import numpy as numpy
-import sys
-import os
+"""Align 48 kHz, signed 16-bit mono PCM recordings to device 1.
+
+Run: python SyncAudio.py ROOM METADATA PCM1 PCM2 ...
+Metadata keys shift_i_j mean the correction to device i on device j's timebase, in samples. 
+Positive corrections prepend zeros; negative corrections remove samples from the beginning. 
+Fractional shifts are rounded to the nearest integer. 
+No clock drift correction implemented.
+"""
+import argparse
 import json
-#Pattern matching
-import re
-#Wav saving
-import scipy.io.wavfile
-#Zip folder creating
+import math
+from pathlib import Path
+import sys
+import tempfile
 import zipfile
 
-## Reads full audio streams
-'''
-Reads the JSON file for each recording session and uses the synchronisation
-mismatch to shift the audio recordings then creates a multichannel audio file
-for download.
-'''
-#Create dictionary filled with a dictionary for each device
-devices = {}
-for i in range(1, len(sys.argv) - 2):
-    var_name = f"Device{i}"
-    devices[var_name] = {}
+import numpy as np
+from scipy.io import wavfile
 
-#Read .txt file associated with the recordings
-file_path = sys.argv[2]
-# Open the file for reading
-try:
-    with open(file_path, 'r') as file:
-        content = file.read().strip()
-except Exception as e:
-    # Send error back to server
-    pass
+SAMPLE_RATE = 48000
+PCM_DTYPE = np.dtype("<i2")
 
-try:
-    data = json.loads(content)
-    #print("Valid JSON detected")
-except json.JSONDecodeError:
-    # Multiple concatenated JSON objects - parse each separately
-    #print("Multiple JSON objects detected - parsing individually")
-    all_data = {}
-    # Find all JSON objects using regex
-    json_objects = re.findall(r'\{[^{}]+\}', content)
-    for obj_str in json_objects:
-        try:
-            obj = json.loads(obj_str)
-            all_data.update(obj)
-        except json.JSONDecodeError:
-            continue
-    data = all_data
 
-# Audio time shift information
-shifts = {}
+def load_metadata(path):
+    """Read a JSON object, or legacy concatenated flat JSON objects."""
+    content = Path(path).read_text(encoding="utf-8").strip()
+    decoder = json.JSONDecoder()
+    merged = {}
+    while content:
+        obj, end = decoder.raw_decode(content)
+        if not isinstance(obj, dict):
+            raise ValueError("Synchronisation metadata must contain JSON objects")
+        merged.update(obj)
+        content = content[end:].lstrip()
+    if not merged:
+        raise ValueError("Synchronisation metadata is empty")
+    return merged
 
-# Track all devices and peak types found
-all_devices = set()
-all_peak_types = set()
 
-for key, value in data.items():
-    if not isinstance(value, (int, float)):
-        continue
+def read_pcm(path):
+    path = Path(path)
+    size = path.stat().st_size
+    if size == 0 or size % PCM_DTYPE.itemsize:
+        raise ValueError(f"Empty or invalid 16-bit PCM file: {path}")
+    return np.memmap(path, dtype=PCM_DTYPE, mode="r")
 
-    # ---- shift_i_j (directional!) ----
-    m = re.match(r'^shift_(\d+)_(\d+)$', key)
-    if m:
-        i, j = int(m.group(1)), int(m.group(2))
-        shifts.setdefault(i, {})[j] = value
-        all_devices.update([i, j])
-        continue
 
-# Read audio from arguments
-audio = {}
-try:
-    for i in range(1, len(sys.argv) - 2):
-        print(sys.argv[i+2])
-        audio[f"audio{i}"] = numpy.memmap(sys.argv[i+2], dtype='int16', mode='r+')
-except Exception as e:
-    # Send error back to server
-    pass
+def get_shift(metadata, device, reference=1):
+    if device == reference:
+        return 0
+    key = f"shift_{device}_{reference}"
+    value = metadata[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{key} must be a numeric sample offset")
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be finite")
+    return round(value)
 
-device_list = sorted(all_devices)
-peak_types = sorted(all_peak_types)
-num_devices = len(device_list)
 
-# Device used as the global reference
-reference_device = 1
-
-# Synchronised audio streams   
-syncAudio = {}
-max_length = 0
-try:
-    for device_id in device_list:
-        if device_id == reference_device:
-            syncAudio[device_id]=audio[f"audio{device_id}"]
-            continue
-        shift_val = shifts[reference_device][device_id]
-        # If audio needs to be delayed in time (zero padded at beginning)
-        if(shift_val > 0):
-            # Delay: prepend zeros
-            num_zeros = int(numpy.abs(shift_val))
-            zeros = numpy.zeros(num_zeros, dtype=numpy.float32)
-            new_array = numpy.concatenate((zeros, audio[f"audio{device_id}"]), axis=0)
-        if(shift_val < 0):
-            # Advance: truncate start
-            num_skip = int(abs(shift_val))
-            if num_skip >= len(audio[f"audio{device_id}"]):
-                new_array = numpy.array([], dtype=numpy.float32)
-            else:
-                new_array = audio[f"audio{device_id}"][num_skip:]
-        # assign new synchronised audio stream
-        syncAudio[device_id]=new_array
-        # Find longest audio stream
-        if len(new_array) > max_length:
-            max_length = len(new_array)
-except Exception as e:
-    # Send error back to server
-    pass
-
-# Pad all audio streams so they are the same length
-try:
-    for device in syncAudio:
-        if len(syncAudio[device]) < max_length:
-            padding = max_length - len(syncAudio[device])
-            syncAudio[device] = numpy.pad(syncAudio[device], (0, padding), mode='constant')
-except Exception as e:
-    # Send error back to server
-    pass
-
-#Save audio channels seperately and in zip file
-sample_rate = 48000
-try:
-    for i in range(1,len(sys.argv)-2):
-        #parse file extension
-        base = os.path.basename(sys.argv[i+2])
-        base, ext = os.path.splitext(base)
-        directory = os.path.dirname(sys.argv[i+2])
-        #Change directory where wav files are created
-        scipy.io.wavfile.write(f"{directory}/{base}_sync.wav", sample_rate, syncAudio[i])
-        # If the data is currently float32/64 convert to int16
-        if numpy.issubdtype(audio[f"audio{i}"].dtype, numpy.floating):
-            # Clip values to [-1.0, 1.0]
-            audio[f"audio{i}"] = numpy.clip(audio[f"audio{i}"], -1.0, 1.0)
-            # Scale to int16
-            audio_int16 = (audio[f"audio{i}"] * 32767).astype(numpy.int16)
-        elif audio[f"audio{i}"].dtype == numpy.int16:
-            # Already int16
-            audio_int16 = numpy.asarray(audio[f"audio{i}"])
+def align_audio(recordings, metadata):
+    """Return int16 channels with a common length, and applied shifts."""
+    if len(recordings) < 2:
+        raise ValueError("At least two recordings are required")
+    aligned = []
+    shifts = []
+    for device, raw in enumerate(recordings, 1):
+        if raw.ndim != 1 or raw.dtype != PCM_DTYPE or len(raw) == 0:
+            raise ValueError(f"Device {device}: expected non-empty mono int16 PCM")
+        shift = get_shift(metadata, device)
+        shifts.append(shift)
+        if shift > 0:
+            aligned.append(np.pad(raw, (shift, 0), mode="constant"))
+        elif shift < 0:
+            if -shift >= len(raw):
+                raise ValueError(f"Device {device}: shift removes entire recording")
+            aligned.append(raw[-shift:])
         else:
-            # Fallback
-            audio_int16 = audio[f"audio{i}"].astype(numpy.int16)
-        # Output filename
-        output_filename = f"{directory}/{base}_sync.pcm"
-        # Write binary data
-        with open(output_filename, 'wb') as f:
-            f.write(audio_int16.tobytes())
-except Exception as e:
-    # Send error back to server
-    pass
+            aligned.append(raw)
+    max_length = max(map(len, aligned))
+    aligned = [
+        np.pad(channel, (0, max_length - len(channel)), mode="constant")
+        for channel in aligned
+    ]
+    return aligned, shifts
 
-try:
-    with zipfile.ZipFile(f"{sys.argv[2]}.zip", 'w') as zipf:
-        #Add audio channel files
-        for i in range(1,len(sys.argv)-2):
-            base = os.path.basename(sys.argv[i+2])
-            base, ext = os.path.splitext(base)
-            try:
-                zipf.write(f"{directory}/{base}_sync.wav",f"{base}_sync.wav")
-            except Exception as e:
-                # Send error back to server
-                pass
-            try:
-                zipf.write(sys.argv[i+2],f"{base}.pcm")
-            except Exception as e:
-                # Send error back to server
-                pass
-            try:
-                zipf.write(f"{directory}/{base}_sync.pcm",f"{base}_sync.pcm")
-            except Exception as e:
-                # Send error back to server
-                pass
-        try:
-            zipf.write(sys.argv[2],f"data.txt")
-        except Exception as e:
-            # Send error back to server
-            pass
-except Exception as e:
-    # Send error back to server
-    pass
+
+def process(metadata_path, pcm_paths):
+    metadata_path = Path(metadata_path)
+    pcm_paths = [Path(p) for p in pcm_paths]
+    if len({p.stem for p in pcm_paths}) != len(pcm_paths):
+        raise ValueError("PCM file basenames must be unique within the archive")
+    metadata = load_metadata(metadata_path)
+    recordings = [read_pcm(p) for p in pcm_paths]
+    aligned, shifts = align_audio(recordings, metadata)
+    archive_path = Path(str(metadata_path) + ".zip")
+    # Write and validate the channels before publishing the archive.
+    outputs = []
+    for path, channel in zip(pcm_paths, aligned):
+        wav_path = path.with_name(path.stem + "_sync.wav")
+        pcm_path = path.with_name(path.stem + "_sync.pcm")
+        wavfile.write(wav_path, SAMPLE_RATE, channel)
+        channel.astype(PCM_DTYPE, copy=False).tofile(pcm_path)
+        outputs.append((path, wav_path, pcm_path))
+    # Publish only a complete ZIP.
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=archive_path.parent,
+                                         suffix=".zip.tmp", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        with zipfile.ZipFile(tmp_path, "w") as archive:
+            for original, wav_path, pcm_path in outputs:
+                for path in (wav_path, original, pcm_path):
+                    archive.write(path, path.name)
+            archive.write(metadata_path, "data.txt")
+        tmp_path.replace(archive_path)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+    print(f"Synchronised {len(aligned)} channels at {SAMPLE_RATE} Hz; "
+          f"{len(aligned[0])} samples/channel; applied shifts {shifts}")
+    print(f"Archive: {archive_path}")
+    return archive_path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("room", help="Session identifier (retained for compatibility)")
+    parser.add_argument("metadata", help="Detection.py output file")
+    parser.add_argument("pcm", nargs="+", help="PCM files in ascending device order")
+    args = parser.parse_args()
+    try:
+        process(args.metadata, args.pcm)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"Synchronisation failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

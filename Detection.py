@@ -1,34 +1,70 @@
-import numpy as numpy
-import matplotlib.pyplot as plt
+"""SyncRecord detection and ranging, with targeted SBS recovery.
+
+
+Run:    python Detection.py ROOM OUTPUT_PREFIX PCM1 PCM2 [PCM3 ...]
+The template prbs1_template_delta.csv is read from the working directory.
+PCM inputs must be mono, signed little-endian 16-bit, 48 kHz, in device order.
+Success: complete JSON at OUTPUT_PREFIX_sync, exit 0.
+Failure: explicit stderr message, nonzero exit; no active incomplete metadata.
+An existing result is preserved under a unique .previous-* name before reruns.
+
+Optional environment variables:
+    SYNCRECORD_MAX_DISTANCE_MM: independently specified upper ranging bound.
+    SYNCRECORD_DEBUG: set to 1 for full peak diagnostics and tracebacks.
+
+The targeted fallback permits a 15-sample deviation in the final peak of one uniquely recoverable triplet; broader experimental validation is pending.
+"""
+import argparse
 import csv
-import sys
-from numpy.fft import fft, ifft
-from itertools import combinations, groupby
-import numpy as np
-from scipy.signal import argrelextrema
-from scipy import interpolate
-from scipy.ndimage import median_filter                   
-import pandas as pd
-import matplotlib.pyplot as plt
-import os
+from itertools import combinations
 import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import traceback
+import uuid
 
-# --------------- Variables --------------------------
-# Correlation window size. For interpolation.
-window_size = 255
-windows = {}
-interpolated_windows = {}
-local_peaks = {}
-major_peaks = {}
-lags = {}
-distances = {}
-valid_peak_positions = {}
-# Finding time mismatch
-global_peaks = {}
-localpeaks = {}
-shifts = {}
+import numpy as np
+from scipy import interpolate
+from scipy.ndimage import median_filter
 
-# --------------- Functions --------------------------
+SPACING = 765
+PEAK_TOLERANCE = 2
+RECOVERY_TOLERANCE = 15
+WINDOW_SIZE = 255
+MASK_RADIUS = 755
+SAMPLE_RATE = 48000
+SOUND_SPEED = 343
+DEFAULT_SM_DISTANCE_MM = 32
+ACOUSTICS = json.loads(os.environ.get("SYNCRECORD_ACOUSTICS", "[]"))
+
+
+def device_settings(index):
+    """The server sends one entry per PCM argument, in the same order."""
+    return (ACOUSTICS[index - 1] or {}) if index <= len(ACOUSTICS) else {}
+
+
+# One room temperature for all PCM channels, normalized to 343 m/s at 20 C.
+ROOM_TEMPERATURE_C = float(os.environ.get("SYNCRECORD_TEMPERATURE_C", "20"))
+ROOM_SOUND_SPEED = SOUND_SPEED * ((ROOM_TEMPERATURE_C + 273.15) / 293.15) ** 0.5
+
+
+def separation_mm(receiver):
+    value = device_settings(receiver).get("separationMm", DEFAULT_SM_DISTANCE_MM)
+    if type(value) not in (int, float) or not np.isfinite(value) or value < 0:
+        raise DetectionError(f"Invalid microphone separation for recording {receiver}")
+    return value
+
+
+def self_lag(receiver):
+    separation = separation_mm(receiver)
+    return separation * 48 / ROOM_SOUND_SPEED
+
+
+
+class DetectionError(RuntimeError):
+    """Invalid input or incomplete acoustic detection."""
 
 def findLocalMaxima(data):
     """
@@ -196,10 +232,15 @@ def revalidate_problematic_peaks(problematic_peaks, corr_data, valid_groups, win
     new_peaks = []
     for peak in problematic_peaks:
         # Extract window around the problematic peak
-        start = (peak - int(window_size / 2))
-        end = (peak + int(window_size / 2))
+        start = max(0, peak - int(window_size / 2))
+        end = min(len(corr_data), peak + int(window_size / 2))
         window = corr_data[start:end]
-        window = window / np.max(np.abs(window))
+        if len(window) < 4:
+            continue
+        scale = np.max(np.abs(window))
+        if not np.isfinite(scale) or scale == 0:
+            continue
+        window = window / scale
         # Interpolate the window
         x_coordinates = np.arange(len(window))
         num_points = (len(window) - 1) * 10 + 1
@@ -208,14 +249,13 @@ def revalidate_problematic_peaks(problematic_peaks, corr_data, valid_groups, win
         interpolated_window = f_cubic(fineSamples)
         # Find the first major peak in the interpolated window
         first_major_peak = find_first_major_peak_dynamic_threshold(fineSamples, interpolated_window)
-        if not first_major_peak:
+        if not first_major_peak[0]:
             continue  # Skip if no major peak is found
-        if(first_major_peak[0]):
-            major_peak_pos = int(start + first_major_peak[0][0])  # Convert back to window index
+        major_peak_pos = int(start + first_major_peak[0][0])
         new_peaks.append(major_peak_pos)
     new_amplitudes = corr_data[new_peaks]
     valid_peaks, problem_peaks = validate_and_correct_peak_groups(
-        new_peaks, new_amplitudes, expected_spacing=765, tolerance=peak_tolerance, max_group_size=3
+        new_peaks, new_amplitudes, expected_spacing=spacing, tolerance=tolerance, max_group_size=3
     )
     return valid_peaks
 
@@ -237,7 +277,7 @@ def find_additional_groups_near_valid_groups(corr_data, valid_groups, window_siz
     #print(f"Valid groups in check: {valid_peak_groups}")
     additional_groups = []
     for i in valid_peak_groups:
-        corr_data[i-64:i+64] = 0
+        corr_data[max(0,i-64):min(len(corr_data),i+64)] = 0
 
     for group in valid_groups:
         # Find the start and end of the window around the group
@@ -259,310 +299,263 @@ def find_additional_groups_near_valid_groups(corr_data, valid_groups, window_siz
 
     return additional_groups
 
-# -------------- Main Script -------------
-devices = {}
-for i in range(1,len(sys.argv)-2):
-    var_name = f"Device{i}"
-    devices[var_name] = {}
+def recover_one_missing_triplet(initial_peaks, accepted_groups, expected_count,
+                                spacing=765, strict_tolerance=2,
+                                last_peak_tolerance=15):
+    """Recover one uniquely identifiable missing group.
 
-array_token = sys.argv[1]
-file_path = sys.argv[2]
-
-sm_distance = 32 # Distance between device speaker and microphone [mm]
-sm_lag = sm_distance / ((1/48)*343)
-
-# Tolerance for sample gap between peaks in a group (should be 765)
-peak_tolerance = 2
-
-## Read Audio from arguments
-audio = {}
-recordings = {}
-try:
-    for i in range(1,len(sys.argv)-2):
-        audio[f"audio{i}"] = numpy.memmap(sys.argv[i+2],dtype='int16', mode='r+')
-        recordings[f"audio{i}"] = numpy.memmap(sys.argv[i+2],dtype='int16', mode='r+')
-except Exception as e:
-    # add error handling
-    pass
-
-## Read PRBS template
-prbs1 = open('./prbs1_template_delta.csv',newline='')
-csvdata1 = csv.reader(prbs1)
-data1 = []
-for row in csvdata1:
-    data1.append(float(row[0]))
-data1 = numpy.array(data1)
-
-## Normalise amplitudes
-data1 = data1/(numpy.max(numpy.abs(data1)))
-try:
-    for i in range(1,len(audio)+1):
-        audio[f"audio{i}"] = audio[f"audio{i}"] / (numpy.max(numpy.abs(audio[f"audio{1}"])))
-except Exception as e:
-    # add error handling
-    pass
-
-# Length of PRBS die down
-bz = 755
-
-# Cross-correlation each audio and template PRBS
-correlations ={}
-correlation_peaks = {}
-correlations_copy = {}
-valid_groups = {}
-problematic_peaks = {}
-
-try:
-    for i in range(1,len(audio)+1):
-        correlations[f"corr{i}"] = numpy.correlate(a=audio[f"audio{i}"], v=data1)
-        correlations[f"corr{i}"] = correlations[f"corr{i}"]/numpy.max(numpy.abs(correlations[f"corr{i}"]))
-        correlations_copy[f"corr{i}"] = numpy.copy(correlations[f"corr{i}"])
-except Exception as e:
-    # Send error back to server
-    pass
-
-# Find initial peaks in correlations. Top amplitude peaks 3* number of devices.
-try:
-    for i in range(1,len(correlations)+1):
-        correlation_peaks[f"corr{i}"] = []
-        correlation_peaks[f"corr{i}"].append(numpy.nanargmax(correlations[f"corr{i}"]))
-        correlations[f"corr{i}"][correlation_peaks[f"corr{i}"][0]-bz:correlation_peaks[f"corr{i}"][0]+bz] = 0
-        for j in range(1,len(devices)*3):
-            correlation_peaks[f"corr{i}"].append(numpy.nanargmax(correlations[f"corr{i}"]))
-            correlations[f"corr{i}"][correlation_peaks[f"corr{i}"][j]-bz:correlation_peaks[f"corr{i}"][j]+bz] = 0
-        correlation_peaks[f"corr{i}"] = np.sort(correlation_peaks[f"corr{i}"])
-except Exception as e:
-    # Send error back to server
-    pass
-
-# Validate and correct peaks for each device dynamically
-try:
-    for i in range(1, len(correlations) + 1):
-        # Check valid groups in the peaks
-        valid_groups[f"corr{i}"], problematic_peaks[f"corr{i}"] = validate_and_correct_peak_groups(
-            correlation_peaks[f"corr{i}"], correlations_copy[f"corr{i}"][correlation_peaks[f"corr{i}"]], expected_spacing=765, tolerance=peak_tolerance, max_group_size=3
-        )
-        valid_peak_positions_temp = [peak for group in valid_groups[f"corr{i}"] for peak in group]
-        if len(valid_groups[f"corr{i}"]) < len(devices):
-            # Preprocess: Remove problematic peaks that are already in valid groups
-            valid_peak_positions_temp = [peak for group in valid_groups[f"corr{i}"] for peak in group]
-            problematic_peaks[f"corr{i}"] = [peak for peak in problematic_peaks[f"corr{i}"] if peak not in valid_peak_positions_temp]
-            # Copy of correlation stream to zero out valid groups.
-            corr = np.copy(correlations_copy[f"corr{i}"])
-            for peak in valid_peak_positions_temp:
-                corr[peak-bz:peak+bz] = 0
-            # Cycle through peaks again
-            corr_peaks = []
-            corr_peaks.append(numpy.nanargmax(corr))
-            corr[corr_peaks[0]-bz:corr_peaks[0]+bz] = 0
-            for j in range(1,len(devices)*3):
-                corr_peaks.append(numpy.nanargmax(corr))
-                corr[corr_peaks[j]-bz:corr_peaks[j]+bz] = 0
-            valid_groups_temp, problematic_peaks_temp = validate_and_correct_peak_groups(
-                corr_peaks, correlations_copy[f"corr{i}"][corr_peaks], expected_spacing=765, tolerance=3, max_group_size=3
-            )
-            if(valid_groups_temp):
-                valid_groups[f"corr{i}"].extend(valid_groups_temp)
-            if(len(valid_groups[f"corr{i}"]) < len(devices)):
-                valid_peak_positions_temp = [peak for group in valid_groups[f"corr{i}"] for peak in group]
-                problematic_peaks[f"corr{i}"] = [peak for peak in problematic_peaks[f"corr{i}"] if peak not in valid_peak_positions_temp]
-                completed_groups = revalidate_problematic_peaks(
-                    problematic_peaks_temp, numpy.copy(correlations_copy[f"corr{i}"]), valid_groups[f"corr{i}"],
-                    window_size=window_size, spacing=765, tolerance=peak_tolerance
-                )
-                if(completed_groups):
-                    valid_groups[f"corr{i}"].extend(completed_groups)
-            valid_peak_positions_temp = [peak for group in valid_groups[f"corr{i}"] for peak in group]
-            correlation_peaks[f"corr{i}"] = [x for x in correlation_peaks[f"corr{i}"] if x in valid_peak_positions_temp]
-        elif (len(valid_groups[f"corr{i}"]) < len(devices)):
-            print(f"Too many valid groups in correlation {i}")
-        # Sort by the first peak in each group    
-        valid_groups[f"corr{i}"] = sorted(valid_groups[f"corr{i}"], key=lambda x: x[0])
-        potential_reflections = find_additional_groups_near_valid_groups(correlations_copy[f"corr{i}"].copy(), valid_groups[f"corr{i}"], window_size=1000, spacing=765, tolerance=2)
-        if(potential_reflections):
-            most_likely_reflection = min(potential_reflections, key=lambda x: x[0])
-            closest_group = min(valid_groups[f"corr{i}"], key=lambda x: abs(x[1] - most_likely_reflection[1]))
-            potential_reflections = None
-            if(most_likely_reflection[1] < closest_group[1]):
-                # Reconstruct the list: if it's the match, swap it; otherwise, keep it.
-                valid_groups[f"corr{i}"] = [most_likely_reflection if x == closest_group else x for x in valid_groups[f"corr{i}"]]
-        # Flatten valid groups into a list of peak positions
-        valid_peak_positions_temp = [peak for group in valid_groups[f"corr{i}"] for peak in group]
-        problematic_peak_positions = problematic_peaks[f"corr{i}"]
-except Exception as e:
-    # Send error back to server
-    pass
-try:
-    # Create file to save distance / sync information
-    file_path_sync = f"{file_path}_sync"
-except Exception as e:
-    # Send error back to server
-    pass
-
-try:
-    # Sort correlation peaks
-    for i in range(1, len(devices)+1):
-        correlation_peaks[f"corr{i}"] = numpy.sort(correlation_peaks[f"corr{i}"])
-except Exception as e:
-    # Send error back to server
-    pass
-
-#Round robin pairs
-devices_list = list(range(1,len(devices)+1))
-recordings = list(range(1,len(devices)+1))
-device_pairs = list(combinations(devices_list,2))
-recording_pairs = list(combinations(recordings,2))
-
-# Get sample differences across all pairs of devices
-try:
-    for (r1, r2) in recording_pairs:
-        
-        valid_peak_positions[f"corr{r1}"] = [peak for group in valid_groups[f"corr{r1}"] for peak in group]
-        valid_peak_positions[f"corr{r2}"] = [peak for group in valid_groups[f"corr{r2}"] for peak in group]
-
-        # Device 1 PRBS 1
-        window = numpy.copy(correlations_copy[f"corr{r1}"])
-        window = window[valid_peak_positions[f"corr{r1}"][(r1*3)-2]-int(window_size/2):valid_peak_positions[f"corr{r1}"][(r1*3)-2]+int(window_size/2)]
-        window = window / numpy.max(numpy.abs(window))
-        windows[f"corr{r1}_{r1}"] =  numpy.copy(window)
-        ## Interpolated Spline
-        min_val = np.min(windows[f"corr{r1}_{r1}"])
-        max_val = np.max(windows[f"corr{r1}_{r1}"])
-        # Get the number of elements in samples
-        original_length = len(windows[f"corr{r1}_{r1}"])
-        x_coordinates = np.arange(len(window))
-        # Calculate the desired number of points for the new array
-        num_points = (original_length -1) * 10 + 1
-        # Create the new array using np.linspace
-        fineSamples = np.linspace(0, len(window)-1, num_points)
-        # Interpolate the window
-        f_cubic = interpolate.interp1d(x_coordinates, window, kind='cubic')
-        interpolated_windows[f"corr{r1}_{r1}"] = f_cubic(fineSamples)
-        peaks = findLocalMaxima(interpolated_windows[f"corr{r1}_{r1}"])
-        local_peaks[f"corr{r1}_{r1}"] = peaks
-        major_peak = find_first_major_peak_dynamic_threshold(fineSamples,interpolated_windows[f"corr{r1}_{r1}"])
-        major_peaks[f"corr{r1}_{r1}"] = major_peak[0][0]
-
-        # Device 1 PRBS 2
-        window = numpy.copy(correlations_copy[f"corr{r1}"])
-        window = window[valid_peak_positions[f"corr{r1}"][(r2*3)-2]-int(window_size/2):valid_peak_positions[f"corr{r1}"][(r2*3)-2]+int(window_size/2)]
-        window = window / numpy.max(numpy.abs(window))
-        windows[f"corr{r1}_{r2}"] =  numpy.copy(window)
-        ## Interpolated Spline
-        min_val = np.min(windows[f"corr{r1}_{r2}"])
-        max_val = np.max(windows[f"corr{r1}_{r2}"])
-        # Get the number of elements in samples
-        original_length = len(windows[f"corr{r1}_{r2}"])
-        x_coordinates = np.arange(len(window))
-        # Calculate the desired number of points for the new array
-        num_points = original_length * 10
-        # Create the new array using np.linspace
-        fineSamples = np.linspace(0, len(window)-1, num_points)
-        # Interpolate the window
-        f_cubic = interpolate.interp1d(x_coordinates, window, kind='cubic')
-        interpolated_windows[f"corr{r1}_{r2}"] = f_cubic(fineSamples)
-        peaks = findLocalMaxima(interpolated_windows[f"corr{r1}_{r2}"])
-        local_peaks[f"corr{r1}_{r2}"] = peaks
-        major_peak = find_first_major_peak_dynamic_threshold(fineSamples,interpolated_windows[f"corr{r1}_{r2}"])
-        major_peaks[f"corr{r1}_{r2}"] = major_peak[0][0]
-
-        # Device 2 PRBS 2
-        window = numpy.copy(correlations_copy[f"corr{r2}"])
-        window = window[valid_peak_positions[f"corr{r2}"][(r2*3)-2]-int(window_size/2):valid_peak_positions[f"corr{r2}"][(r2*3)-2]+int(window_size/2)]
-        window = window / numpy.max(numpy.abs(window))
-        windows[f"corr{r2}_{r2}"] =  numpy.copy(window)
-        ## Interpolated Spline
-        min_val = np.min(windows[f"corr{r2}_{r2}"])
-        max_val = np.max(windows[f"corr{r2}_{r2}"])
-        # Get the number of elements in samples
-        original_length = len(windows[f"corr{r2}_{r2}"])
-        x_coordinates = np.arange(len(window))
-        # Calculate the desired number of points for the new array
-        num_points = (original_length -1) * 10 + 1
-        # Create the new array using np.linspace
-        fineSamples = np.linspace(0, len(window)-1, num_points)
-        # Interpolate the window
-        f_cubic = interpolate.interp1d(x_coordinates, window, kind='cubic')
-        interpolated_windows[f"corr{r2}_{r2}"] = f_cubic(fineSamples)
-        peaks = findLocalMaxima(interpolated_windows[f"corr{r2}_{r2}"])
-        local_peaks[f"corr{r2}_{r2}"] = peaks
-        major_peak = find_first_major_peak_dynamic_threshold(fineSamples,interpolated_windows[f"corr{r2}_{r2}"])
-        major_peaks[f"corr{r2}_{r2}"] = major_peak[0][0]
-
-        #Device 2 PRBS 1
-        window = numpy.copy(correlations_copy[f"corr{r2}"])
-        window = window[valid_peak_positions[f"corr{r2}"][(r1*3)-2]-int(window_size/2):valid_peak_positions[f"corr{r2}"][(r1*3)-2]+int(window_size/2)]
-        window = window / numpy.max(numpy.abs(window))
-        windows[f"corr{r2}_{r1}"] =  numpy.copy(window)
-        ## Interpolated Spline
-        min_val = np.min(windows[f"corr{r2}_{r1}"])
-        max_val = np.max(windows[f"corr{r2}_{r1}"])
-        # Get the number of elements in samples
-        original_length = len(windows[f"corr{r2}_{r1}"])
-        x_coordinates = np.arange(len(window))
-        # Calculate the desired number of points for the new array
-        num_points = original_length * 10
-        # Create the new array using np.linspace
-        fineSamples = np.linspace(0, len(window)-1, num_points)
-        # Interpolate the window
-        f_cubic = interpolate.interp1d(x_coordinates, window, kind='cubic')
-        interpolated_windows[f"corr{r2}_{r1}"] = f_cubic(fineSamples)
-        peaks = findLocalMaxima(interpolated_windows[f"corr{r2}_{r1}"])
-        local_peaks[f"corr{r2}_{r1}"] = peaks
-        major_peak = find_first_major_peak_dynamic_threshold(fineSamples,interpolated_windows[f"corr{r2}_{r1}"])
-        major_peaks[f"corr{r2}_{r1}"] = major_peak[0][0]
-
-        delta1 = numpy.abs((major_peaks[f"corr{r1}_{r1}"]+valid_peak_positions[f"corr{r1}"][(r1*3)-2]-int(window_size/2)-sm_lag)-(major_peaks[f"corr{r1}_{r2}"]+valid_peak_positions[f"corr{r1}"][(r2*3)-2]-int(window_size/2)))
-        delta2 = numpy.abs((major_peaks[f"corr{r2}_{r1}"]+valid_peak_positions[f"corr{r2}"][(r1*3)-2]-int(window_size/2))-(major_peaks[f"corr{r2}_{r2}"]+valid_peak_positions[f"corr{r2}"][(r2*3)-2]-int(window_size/2)-sm_lag))
-        lags[f"lag_{r1}_{r2}"] = numpy.abs(delta1 - delta2)
-        distances[f"distance_{r1}_{r2}"] = (lags[f"lag_{r1}_{r2}"]/2)*(1/48)*343
-        localpeaks[f"peak_{r1}_{r1}"]=(major_peaks[f"corr{r1}_{r1}"]+valid_peak_positions[f"corr{r1}"][(r1*3)-2]-int(window_size/2)-sm_lag)
-        localpeaks[f"peak_{r1}_{r2}"]=(major_peaks[f"corr{r1}_{r2}"]+valid_peak_positions[f"corr{r1}"][(r2*3)-2]-int(window_size/2))
-        localpeaks[f"peak_{r2}_{r1}"]=(major_peaks[f"corr{r2}_{r1}"]+valid_peak_positions[f"corr{r2}"][(r1*3)-2]-int(window_size/2))
-        localpeaks[f"peak_{r2}_{r2}"]=(major_peaks[f"corr{r2}_{r2}"]+valid_peak_positions[f"corr{r2}"][(r2*3)-2]-int(window_size/2)-sm_lag)
-        
-        global_peaks[f"g_peak_{r1}_{r1}"]=localpeaks[f"peak_{r1}_{r1}"]
-        global_peaks[f"g_peak_{r2}_{r1}"]=localpeaks[f"peak_{r1}_{r1}"]+(lags[f"lag_{r1}_{r2}"]/2)
-        global_peaks[f"g_peak_{r1}_{r2}"]=localpeaks[f"peak_{r2}_{r2}"]+(lags[f"lag_{r1}_{r2}"]/2)
-        global_peaks[f"g_peak_{r2}_{r2}"]=localpeaks[f"peak_{r2}_{r2}"]
-
-        shifts[f"shift_{r1}_{r2}"]=global_peaks[f"g_peak_{r1}_{r2}"]-localpeaks[f"peak_{r1}_{r2}"]
-        shifts[f"shift_{r2}_{r1}"]=global_peaks[f"g_peak_{r2}_{r1}"]-localpeaks[f"peak_{r2}_{r1}"]
-except Exception as e:
-    # Send error back to server
-    pass
+    Retain strict spacing for the first two maxima, which include the middle peak used in ranging.
+    Permit a larger discrepancy in the last maximum only. Never replace accepted groups or invent peaks.
+    """
+    if len(accepted_groups) != expected_count - 1:
+        return None
+    used = {int(p) for group in accepted_groups for p in group}
+    remaining = sorted({int(p) for p in initial_peaks} - used)
+    candidates = []
+    for a, b, c in combinations(remaining, 3):
+        if abs(b-a-spacing) > strict_tolerance:
+            continue
+        if abs(c-b-spacing) > last_peak_tolerance:
+            continue
+        if any(not (c < min(g) or a > max(g)) for g in accepted_groups):
+            continue
+        candidates.append((a,b,c))
+    return candidates[0] if len(candidates) == 1 else None
 
 
-## Save information to file
-# Writing to txt type file
-'''
-try:
-    with open(array_token,'w') as f:
-        for key, value in distances.items():
-            f.write(f"{key}: {value}\n")
-except IOError as e:
-    print(f"Error writing sync information to file: {e}")
+def log(message, debug=False):
+    if not debug or os.environ.get("SYNCRECORD_DEBUG") == "1":
+        print(message, flush=True)
 
-# Writing to file in JSON format
-'''
 
-try:
-    combined_data = {}
-    combined_data.update(distances)
-    combined_data.update(lags)
-    combined_data.update(global_peaks)
-    combined_data.update(localpeaks)
-    combined_data.update(shifts)
-    
-    with open(file_path_sync, 'w') as f:
-        json.dump(combined_data, f, indent=4)
-except IOError as e:
-    print(f"Error writing sync information to file: {e}")
+def read_pcm(path):
+    path = Path(path)
+    size = path.stat().st_size
+    if not size or size % 2:
+        raise DetectionError(f"Empty or invalid 16-bit PCM file: {path}")
+    samples = np.memmap(path, dtype="<i2", mode="r")
+    if not np.any(samples):
+        raise DetectionError(f"Silent PCM input: {path}")
+    return samples
 
-'''
-for key, value in distances.items():
-    print(f"{key}: {value}")
-print(f"-"*30)
-'''
-#print("End of script")
-### ----- Testing plots ------
+
+def read_template(path="prbs1_template_delta.csv"):
+    with open(path, newline="") as f:
+        data = np.array([float(row[0]) for row in csv.reader(f) if row], dtype=float)
+    if len(data) < 4 or not np.isfinite(data).all() or not np.any(data):
+        raise DetectionError("PRBS template is empty, silent or invalid")
+    return data / np.max(np.abs(data))
+
+
+def mask(corr, peak, radius=MASK_RADIUS):
+    corr[max(0, peak-radius):min(len(corr), peak+radius)] = 0
+
+
+def strongest_peaks(corr, count):
+    work = corr.copy()
+    peaks = []
+    for _ in range(count):
+        peak = int(np.argmax(work))
+        if work[peak] <= 0:
+            break
+        peaks.append(peak)
+        mask(work, peak)
+    return np.array(sorted(peaks), dtype=int)
+
+
+def detect_groups(corr, expected, recording):
+    initial = strongest_peaks(corr, 3*expected)
+    log(f"Recording {recording}: initial maxima {initial.tolist()}", debug=True)
+    groups, problems = validate_and_correct_peak_groups(
+        initial, corr[initial], expected_spacing=SPACING,
+        tolerance=PEAK_TOLERANCE, max_group_size=3)
+    if len(groups) < expected:
+        remaining = corr.copy()
+        for g in groups:
+            for p in g:
+                mask(remaining, p)
+        # Match the original recovery order and tolerance.
+        second_peaks = strongest_peaks(remaining, 3*expected)
+        more, problems = validate_and_correct_peak_groups(
+            second_peaks, corr[second_peaks], expected_spacing=SPACING,
+            tolerance=3, max_group_size=3)
+        groups.extend(more)
+        if len(groups) < expected:
+            more = revalidate_problematic_peaks(
+                problems, corr.copy(), groups, window_size=WINDOW_SIZE,
+                spacing=SPACING, tolerance=PEAK_TOLERANCE)
+            groups.extend(more)
+    groups.sort(key=lambda g: g[0])
+    log(f"Recording {recording}: groups after standard recovery {groups}", debug=True)
+    if groups:
+        reflections = find_additional_groups_near_valid_groups(
+            corr.copy(), groups, window_size=1000, spacing=SPACING, tolerance=2)
+        if reflections:
+            earliest = min(reflections, key=lambda g: g[0])
+            closest = min(groups, key=lambda g: abs(g[1]-earliest[1]))
+            if earliest[1] < closest[1]:
+                groups = [earliest if g == closest else g for g in groups]
+    recovered = recover_one_missing_triplet(
+        initial, groups, expected, spacing=SPACING,
+        strict_tolerance=PEAK_TOLERANCE, last_peak_tolerance=RECOVERY_TOLERANCE)
+    if recovered is not None:
+        groups.append(recovered)
+        groups.sort(key=lambda g:g[0])
+        log(f"Recording {recording}: fallback recovered {recovered}; "
+            f"spacings {recovered[1]-recovered[0]}, {recovered[2]-recovered[1]}")
+    if len(groups) != expected or any(len(g) != 3 for g in groups):
+        raise DetectionError(
+            f"Recording {recording}: expected {expected} SBS groups, got {len(groups)}")
+    flat = [int(p) for g in groups for p in g]
+    if any(b <= a for a,b in zip(flat,flat[1:])):
+        raise DetectionError(f"Recording {recording}: SBS groups overlap or are out of order")
+    log(f"Recording {recording}: final groups {groups}", debug=True)
+    return groups, recovered is not None
+
+
+def refine_peak(corr, center, receiver, emitter):
+    half = WINDOW_SIZE // 2
+    start, stop = int(center)-half, int(center)+half
+    if start < 0 or stop > len(corr):
+        raise DetectionError(f"Recording {receiver}, emitter {emitter}: peak window out of bounds")
+    window = corr[start:stop]
+    scale = np.max(np.abs(window))
+    if not np.isfinite(scale) or scale == 0:
+        raise DetectionError(f"Recording {receiver}, emitter {emitter}: invalid correlation window")
+    window = window / scale
+    x = np.arange(len(window))
+    # Preserve the original self- and cross-emission interpolation grids.
+    n = (len(window)-1)*10+1 if receiver == emitter else len(window)*10
+    fine = np.linspace(0, len(window)-1, n)
+    spline = interpolate.interp1d(x, window, kind="cubic")(fine)
+    peak, _ = find_first_major_peak_dynamic_threshold(fine, spline)
+    if not peak:
+        raise DetectionError(f"Recording {receiver}, emitter {emitter}: no qualifying refined peak")
+    return float(peak[0]+center-half-(self_lag(receiver) if receiver == emitter else 0))
+
+
+def calculate_results(peaks, count, recovered, max_distance_mm=None):
+    distances, lags, global_peaks, shifts = {}, {}, {}, {}
+    local_peaks = {}
+    for a,b in combinations(range(1,count+1),2):
+        aa, ab, ba, bb = peaks[a,a], peaks[a,b], peaks[b,a], peaks[b,b]
+        delta1, delta2 = abs(aa-ab), abs(ba-bb)
+        lag = abs(delta1-delta2)
+        distance = (lag/2)*(1/48)*ROOM_SOUND_SPEED
+        if not np.isfinite(distance):
+            raise DetectionError(f"Pair {a}-{b}: non-finite distance")
+        if max_distance_mm is not None and distance > max_distance_mm:
+            raise DetectionError(f"Pair {a}-{b}: {distance:.3f} mm exceeds configured range "
+                                 f"{max_distance_mm:g} mm")
+        distances[f"distance_{a}_{b}"] = distance
+        lags[f"lag_{a}_{b}"] = lag
+        for i,j,value in ((a,a,aa),(a,b,ab),(b,a,ba),(b,b,bb)):
+            local_peaks[f"peak_{i}_{j}"] = value
+        global_peaks.update({f"g_peak_{a}_{a}":aa,
+                             f"g_peak_{b}_{a}":aa+lag/2,
+                             f"g_peak_{a}_{b}":bb+lag/2,
+                             f"g_peak_{b}_{b}":bb})
+        shifts[f"shift_{a}_{b}"] = global_peaks[f"g_peak_{a}_{b}"]-ab
+        shifts[f"shift_{b}_{a}"] = global_peaks[f"g_peak_{b}_{a}"]-ba
+        log(f"Pair {a}-{b}: intervals {delta1:.3f}, {delta2:.3f}; "
+            f"distance={distance:.3f} mm", debug=True)
+    result = {**distances,**lags,**global_peaks,**local_peaks,**shifts}
+    pairs = list(combinations(range(1,count+1),2))
+    if len(distances) != len(pairs) or len(shifts) != 2*len(pairs):
+        raise DetectionError("Incomplete pairwise results")
+    if not all(np.isfinite(v) for v in result.values()):
+        raise DetectionError("Non-finite ranging or synchronisation metadata")
+    # Keep original flat numeric schema; recovery flags are additional.
+    result.update({f"recovered_triplet_recording_{i}":True for i in recovered})
+    return result
+
+
+def detect(pcm_paths, template, max_distance_mm=None):
+    count = len(pcm_paths)
+    if count < 2:
+        raise DetectionError("At least two recording files are required")
+    if len({Path(p).resolve() for p in pcm_paths}) != count:
+        raise DetectionError("Duplicate PCM input paths")
+    peaks, recovered = {}, []
+    for receiver,path in enumerate(pcm_paths,1):
+        try:
+            audio = read_pcm(path)
+            if len(audio) < len(template):
+                raise DetectionError("Recording shorter than PRBS template")
+            # Use positive normalisation; float conversion avoids int16 abs overflow.
+            # Correlation normalisation cancels this amplitude scaling.
+            data = audio.astype(np.float64)
+            if receiver == 1:
+                data /= np.max(np.abs(data))
+            corr = np.correlate(data, template)
+            scale = np.max(np.abs(corr))
+            if not np.isfinite(scale) or scale == 0:
+                raise DetectionError("Invalid or zero cross-correlation")
+            corr /= scale
+            groups, used_recovery = detect_groups(corr, count, receiver)
+            if used_recovery:
+                recovered.append(receiver)
+            for emitter, group in enumerate(groups,1):
+                peaks[receiver,emitter] = refine_peak(corr, group[1], receiver, emitter)
+        except Exception as exc:
+            raise DetectionError(f"Recording {receiver} ({path}): {exc}") from exc
+    return calculate_results(peaks, count, recovered, max_distance_mm)
+
+
+def publish_json(path, data):
+    path = Path(path)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name+".", suffix=".tmp",
+                                         delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(data, f, indent=4, allow_nan=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("room", help="Session identifier, retained for compatibility")
+    parser.add_argument("output_prefix", help="Prefix for the _sync JSON file")
+    parser.add_argument("pcm", nargs="+", help="Recording paths in device order")
+    args = parser.parse_args(argv)
+    output = Path(str(args.output_prefix)+"_sync")
+    try:
+        # Never leave stale metadata at the active filename on a failed rerun.
+        # Preserve the previous file instead of deleting it.
+        if output.exists():
+            backup = output.with_name(output.name+".previous-"+uuid.uuid4().hex)
+            os.replace(output, backup)
+            log(f"Previous metadata preserved: {backup}")
+        text = os.environ.get("SYNCRECORD_MAX_DISTANCE_MM")
+        bound = float(text) if text else None
+        if bound is not None and (not np.isfinite(bound) or bound <= 0):
+            raise DetectionError("SYNCRECORD_MAX_DISTANCE_MM must be finite and positive")
+        if len(args.pcm) < 2:
+            raise DetectionError("At least two recordings are required")
+        log(f"Expected devices: {len(args.pcm)}")
+        if ACOUSTICS and len(ACOUSTICS) != len(args.pcm):
+            raise DetectionError("Acoustic settings must match the PCM file count")
+        log(f"[Acoustics] Room {args.room}: {ROOM_TEMPERATURE_C:g} C, {ROOM_SOUND_SPEED:.2f} m/s")
+        for receiver, path in enumerate(args.pcm, 1):
+            source = "device" if "separationMm" in device_settings(receiver) else "fallback"
+            log(f"[Acoustics] {Path(path).name}: {separation_mm(receiver):g} mm ({source}), "
+                f"self lag {self_lag(receiver):.4f} samples")
+        result = detect(args.pcm, read_template(), bound)
+        publish_json(output, result)
+        log(f"Detection complete: {len(args.pcm)*(len(args.pcm)-1)//2} pairs; {output}")
+        return 0
+    except Exception as exc:
+        print(f"Detection failed: {exc}", file=sys.stderr, flush=True)
+        if os.environ.get("SYNCRECORD_DEBUG") == "1":
+            traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

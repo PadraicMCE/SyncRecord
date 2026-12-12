@@ -9,6 +9,8 @@ services:
     ports:
       # Maps Host Port 3000 -> Container Port 3000
       - "3000:3000"
+    volumes:
+      - ./ssl:/app/ssl:ro
     networks:
       - app-net
     environment:

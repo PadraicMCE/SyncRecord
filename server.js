@@ -33,6 +33,7 @@ const buffers = {};	//Buffers for audio data
 
 const roomProcessingPromises = new Map();
 // Map for masters of each array
+const roomAcoustics = new Map();
 const roomMaster = new Map();   // roomId -> socket.id of the master
 
 const storage = multer.diskStorage({
@@ -86,6 +87,30 @@ const io = socketio(server);
 io.on('connection', socket => {
     socket.emit('message', 'Welcome to server');
 
+    // Keep settings scoped to the sending socket, including before room selection.
+    socket.data.acoustics = { separationMm: 32, temperatureC: 20 };
+    function updateAcoustics(data) {
+        if (!data) return;
+        const current = socket.data.acoustics;
+        const { separationMm = current.separationMm, temperatureC = current.temperatureC } = data;
+        if (!Number.isFinite(separationMm) || separationMm < 0 ||
+            !Number.isFinite(temperatureC) || temperatureC <= -273.15) return;
+        socket.data.acoustics = { separationMm, temperatureC };
+        if (data.separationMm !== undefined) {
+            console.log(`[Acoustics] Device ${socket.id} received and stored separation: ${separationMm} mm`);
+        }
+        const roomId = socket.data.masterRoom;
+        if (roomMaster.get(roomId) === socket.id) {
+            roomAcoustics.get(roomId).temperatureC = temperatureC;
+            if (data.temperatureC !== undefined) {
+                console.log(`[Acoustics] Room ${roomId} received and stored temperature: ${temperatureC} °C from ${socket.id}`);
+            }
+        } else if (data.temperatureC !== undefined) {
+            console.log(`[Acoustics] Device ${socket.id} stored temperature preference: ${temperatureC} °C (room temperature unchanged)`);
+        }
+    }
+    socket.on('acousticSettings', updateAcoustics);
+
 	socket.on('disconnect', function(message) {
 		console.log(`Socket ${socket.id} disconnected.`);
 		// Check if this socket was the master of any room
@@ -95,6 +120,7 @@ io.on('connection', socket => {
 				console.log(`Master ${socket.id} left room ${roomId}. Triggering cleanup.`);
 				// Remove the master entry from the map
 				roomMaster.delete(roomId);
+                roomAcoustics.delete(roomId);
 				// Clean up buffers for all devices in this room
 				if (buffers[roomId]) {
 					console.log(`Clearing buffers for room ${roomId}...`);
@@ -135,6 +161,9 @@ io.on('connection', socket => {
 		if (!roomMaster.has(room)) {
 			// First client that ever joins this room becomes the master
 			roomMaster.set(room, id);
+            socket.data.masterRoom = room;
+            roomAcoustics.set(room, { temperatureC: socket.data.acoustics.temperatureC });
+            console.log(`[Acoustics] Room ${room} stored initial temperature: ${socket.data.acoustics.temperatureC} °C from ${id}`);
 			console.log(`${id} is now the MASTER of room ${room}`);
 		}
 		//Initialise a new nested buffer for the room
@@ -186,6 +215,11 @@ io.on('connection', socket => {
 		//console.log('Received "distanceRecord" with command: '+message.command+' from: '+socket.id);
 		if(message.command == 'Started')
 		{
+			updateAcoustics(message);
+			socket.data.recording = {
+				room: message.room, timedate: message.timedate,
+				device: Number(message.devinarray), separationMm: socket.data.acoustics.separationMm
+			};
 			console.log("Started received by: "+socket.id+"  with calibrating: "+message.calibrating)
 			try{
 				io.to(message.master).emit('distanceRecord',{
@@ -286,7 +320,11 @@ io.on('connection', socket => {
 		}
 		else if(message.command == 'Start')
 		{
-			console.log("Start command recieved"+"  with calibrating: "+message.calibrating)
+			const settings = roomAcoustics.get(message.room);
+            if (settings) {
+                settings.recording = { timedate: message.timedate, temperatureC: settings.temperatureC };
+            }
+            console.log("Start command recieved"+"  with calibrating: "+message.calibrating)
 			io.to(message.room).emit('distanceRecord',{
 				timedate: message.timedate,
 				command: 'Start',
@@ -380,6 +418,17 @@ io.on('connection', socket => {
 
 			// Audio stream snapshot paths to pass to Detection.py
     		const snapshotPaths = [];
+			const settings = roomAcoustics.get(message.room);
+            const temperatureC = settings?.recording && settings.recording.timedate === message.timedate
+                ? settings.recording.temperatureC : (settings?.temperatureC ?? 20);
+            const acousticsByDevice = new Map();
+			for (const id of deviceList) {
+				const recording = io.sockets.sockets.get(id)?.data.recording;
+				if (recording?.room === message.room && recording.timedate === message.timedate) {
+					acousticsByDevice.set(recording.device, { separationMm: recording.separationMm });
+				}
+			}
+			const snapshotAcoustics = [];
 
 			deviceList.forEach((deviceId, index) => {
 				const devNum = index + 1;
@@ -389,6 +438,7 @@ io.on('connection', socket => {
 					// Copy to same directory with a new suffix
 					fs.copyFileSync(sourceFile, snapshotFile);
 					snapshotPaths.push(snapshotFile);
+					snapshotAcoustics.push(acousticsByDevice.get(devNum) || null);
 				}
 			});
 
@@ -401,7 +451,12 @@ io.on('connection', socket => {
 				let options = {
 					mode: 'text',
 					pythonOptions: ['-u'], // get print results in real-time
-					args: scriptArgs
+					args: scriptArgs,
+					env: {
+                        ...process.env,
+                        SYNCRECORD_TEMPERATURE_C: String(temperatureC),
+                        SYNCRECORD_ACOUSTICS: JSON.stringify(snapshotAcoustics)
+                    }
 				};
 				// Create a new PythonShell instance
 				let pyshell = new PythonShell('./Detection.py', options);

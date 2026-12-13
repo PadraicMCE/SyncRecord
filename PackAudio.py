@@ -1,7 +1,7 @@
 import numpy as numpy
 import sys
 import os
-import json
+from recording_metadata import write_metadata
 #Pattern matching
 import re
 #Wav saving
@@ -28,9 +28,8 @@ try:
         audio[f"audio{i}"] = numpy.memmap(sys.argv[i+2], dtype='int16', mode='r+')
         if(len(audio[f"audio{i}"]) > max_length):
             max_length = len(audio[f"audio{i}"])
-except Exception as e:
-    # Send error back to server
-    pass
+except Exception as error:
+    raise SystemExit(f"Audio packaging failed: {error}") from error
 
 # Pad all audio streams so they are the same length
 try:
@@ -38,9 +37,8 @@ try:
         if len(audio[device]) < max_length:
             padding = max_length - len(audio[device])
             audio[device] = numpy.pad(audio[device], (0, padding), mode='constant')
-except Exception as e:
-    # Send error back to server
-    pass
+except Exception as error:
+    raise SystemExit(f"Audio packaging failed: {error}") from error
 
 #Save audio channels seperately and in zip file
 sample_rate = 48000
@@ -52,9 +50,8 @@ try:
         directory = os.path.dirname(sys.argv[i+2])
         #Change directory where wav files are created
         scipy.io.wavfile.write(f"{directory}/{base}.wav", sample_rate, audio[f"audio{i}"])
-except Exception as e:
-    # Send error back to server
-    pass
+except Exception as error:
+    raise SystemExit(f"Audio packaging failed: {error}") from error
 
 try:
     with zipfile.ZipFile(f"{sys.argv[2]}.zip", 'w') as zipf:
@@ -64,6 +61,6 @@ try:
             base, ext = os.path.splitext(base)
             zipf.write(f"{directory}/{base}.wav",f"{base}.wav")
             zipf.write(sys.argv[i+2],f"{base}.pcm")
-except Exception as e:
-    # Send error back to server
-    pass
+        write_metadata(zipf, sys.argv[3:], sample_rate, max_length)
+except Exception as error:
+    raise SystemExit(f"Audio packaging failed: {error}") from error

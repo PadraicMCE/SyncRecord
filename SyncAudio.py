@@ -17,6 +17,8 @@ import zipfile
 import numpy as np
 from scipy.io import wavfile
 
+from recording_metadata import write_metadata
+
 SAMPLE_RATE = 48000
 PCM_DTYPE = np.dtype("<i2")
 
@@ -112,6 +114,7 @@ def process(metadata_path, pcm_paths):
                 for path in (wav_path, original, pcm_path):
                     archive.write(path, path.name)
             archive.write(metadata_path, "data.txt")
+            write_metadata(archive, pcm_paths, SAMPLE_RATE, len(aligned[0]), shifts)
         tmp_path.replace(archive_path)
     finally:
         if tmp_path is not None and tmp_path.exists():

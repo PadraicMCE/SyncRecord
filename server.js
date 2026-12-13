@@ -1,6 +1,6 @@
 /* ************************************
     Written by: Padraic McEvoy
-    Last updated 25/05/2026
+    Last updated 13/12/2026
 ************************************ */
 /* **********************************
 **** Settings for cloud/local deployment ****
@@ -26,12 +26,13 @@ const express = require('express');
 const socketio = require('socket.io');
 //Import PythonShell module.
 const {PythonShell} = require('python-shell');
+const { fail, report, onPythonResult } = require('./processing');
 //Package to convert pcm to wav
 const WaveFile = require('wavefile').WaveFile;
 const multer = require('multer');
 const buffers = {};	//Buffers for audio data
 
-const roomProcessingPromises = new Map();
+const roomProcessingPromises = Object.create(null);
 // Map for masters of each array
 const roomAcoustics = new Map();
 const roomMaster = new Map();   // roomId -> socket.id of the master
@@ -82,6 +83,17 @@ if(local_deploy)
 	server = https.createServer(https_options, app);
 }
 
+// Match the PCM argument order even if devices report their settings out of order.
+function archiveEnvironment(recording, count) {
+    const devices = Array.from({ length: count }, (_, i) => recording.acoustics.get(i + 1) ?? null);
+    return {
+        ...process.env,
+        SYNCRECORD_ID: String(recording.timedate),
+        SYNCRECORD_TEMPERATURE_C: String(recording.temperatureC),
+        SYNCRECORD_ACOUSTICS: JSON.stringify(devices)
+    };
+}
+
 const io = socketio(server);
 
 io.on('connection', socket => {
@@ -94,7 +106,10 @@ io.on('connection', socket => {
         const current = socket.data.acoustics;
         const { separationMm = current.separationMm, temperatureC = current.temperatureC } = data;
         if (!Number.isFinite(separationMm) || separationMm < 0 ||
-            !Number.isFinite(temperatureC) || temperatureC <= -273.15) return;
+            !Number.isFinite(temperatureC) || temperatureC <= -273.15) {
+            report(io, socket.id, 'INVALID_SETTINGS', { fatal: false });
+            return;
+        }
         socket.data.acoustics = { separationMm, temperatureC };
         if (data.separationMm !== undefined) {
             console.log(`[Acoustics] Device ${socket.id} received and stored separation: ${separationMm} mm`);
@@ -113,6 +128,22 @@ io.on('connection', socket => {
 
 	socket.on('disconnect', function(message) {
 		console.log(`Socket ${socket.id} disconnected.`);
+        const room = socket.data.room;
+        const active = roomAcoustics.get(room)?.recording;
+        if (room && roomMaster.get(room) === socket.id) {
+            if (active) {
+                active.failed = true;
+                clearTimeout(active.deadline);
+                active.child?.kill('SIGKILL');
+            }
+            report(io, room, 'ROOM_CLOSED', { fatal: true, room });
+            io.in(room).socketsLeave(room);
+        } else if (room && roomMaster.has(room)) {
+            const ids = [...(io.sockets.adapter.rooms.get(room) || [])];
+            ids.forEach((id, index) => io.to(id).emit('DevNumAssigned', index + 1));
+            io.to(roomMaster.get(room)).emit('deviceIds', ids);
+            fail(io, active, 'DEVICE_DISCONNECTED');
+        }
 		// Check if this socket was the master of any room
 		// Iterate through roomMaster map to find matches
 		for (const [roomId, masterId] of roomMaster.entries()) {
@@ -150,7 +181,12 @@ io.on('connection', socket => {
 
     socket.on('joinRoom', function(message)
 	{
-		room = message.room;
+        const room = message.room;
+        const active = roomAcoustics.get(room)?.recording;
+        if (active && !active.failed && !active.complete) {
+            return report(io, socket.id, 'ROOM_BUSY', { fatal: false, joinFailed: true });
+        }
+        socket.data.room = room;
 		socket.join(room);
 		var id = socket.id;
 		console.log(id);
@@ -200,26 +236,61 @@ io.on('connection', socket => {
 
 	socket.on('audioData', function(message)
 	{
-		const roomDir = `./public/tmp/${message.room}`;
-    	const filename = `${message.timedate}_${message.device}.pcm`;
-    	const filePath = path.join(roomDir, filename);
-		//Decode the Base64 data from the client
-		const bufferData = Buffer.from(message.audioData, 'base64');
-		const position = parseInt(message.totData);
-		// Write the audio stream data to the file at the correct position
-		writeToPcmFile(filePath, bufferData, position);
+        const active = roomAcoustics.get(message?.room)?.recording;
+        if (!active || active.failed || active.complete || active.timedate !== message.timedate ||
+            !socket.rooms.has(message.room)) return;
+        const file = path.join(__dirname, 'public', 'tmp', message.room,
+            message.timedate + '_' + Number(message.device) + '.pcm');
+        const write = writeToPcmFile(file, message.audioData, Number(message.totData))
+            .catch(error => fail(io, active, 'FILE_WRITE_FAILED', error))
+            .finally(() => active.writes.delete(write));
+        active.writes.add(write);
 	});
 
-	socket.on('distanceRecord', function(message)
+    socket.on('distanceRecord', message => {
+        handleRecording(message).catch(error => {
+            const active = roomAcoustics.get(message?.room)?.recording;
+            if (active && active.timedate === message.timedate) fail(io, active, 'FILE_WRITE_FAILED', error);
+            else console.error('Recording request failed', error);
+        });
+    });
+
+    async function handleRecording(message)
 	{
-		//console.log('Received "distanceRecord" with command: '+message.command+' from: '+socket.id);
+        const state = roomAcoustics.get(message?.room);
+        if (!state || !socket.rooms.has(message.room)) return;
+        const recording = state.recording;
+        if (message.command !== 'Start' &&
+            (!recording || recording.failed || recording.complete || recording.timedate !== message.timedate)) return;
+        if (['Start', 'Stop', 'Sync', 'SyncAudio', 'download'].includes(message.command) &&
+            roomMaster.get(message.room) !== socket.id) return;
+        message.master = roomMaster.get(message.room);
+        if (['Sync', 'SyncAudio', 'download'].includes(message.command)) {
+            if (message.command === 'Sync' && recording.detectionRequested) return;
+            if (message.command === 'download' && recording.packRequested) return;
+            if (message.command === 'Sync') recording.detectionRequested = true;
+            if (message.command === 'download') recording.packRequested = true;
+            if (message.command !== 'SyncAudio' || roomProcessingPromises[message.room]) {
+                clearTimeout(recording.deadline);
+            }
+            await Promise.all([...recording.writes]);
+            if (recording.failed) return;
+        }
 		if(message.command == 'Started')
 		{
+            recording.started.add(socket.id);
+            if (!recording.stopping && recording.started.size === io.sockets.adapter.rooms.get(message.room).size) {
+                clearTimeout(recording.deadline);
+                if (message.calibrating) {
+                    recording.deadline = setTimeout(() => fail(io, recording, 'RECORDING_TIMEOUT'),
+                        30000 + 10000 * recording.started.size);
+                }
+            }
 			updateAcoustics(message);
-			socket.data.recording = {
-				room: message.room, timedate: message.timedate,
-				device: Number(message.devinarray), separationMm: socket.data.acoustics.separationMm
-			};
+			const deviceNumber = Number(message.devinarray);
+            if (!recording.acoustics.has(deviceNumber)) {
+                recording.acoustics.set(deviceNumber, { separationMm: socket.data.acoustics.separationMm });
+            }
 			console.log("Started received by: "+socket.id+"  with calibrating: "+message.calibrating)
 			try{
 				io.to(message.master).emit('distanceRecord',{
@@ -239,7 +310,7 @@ io.on('connection', socket => {
 			var time = message.localtime;
 			fs.appendFile('./public/tmp/'+message.room+'/'+name,'startrecord '+dev+': '+time+'\r',
 			function(err){
-				if(err) throw err;
+				if (err) fail(io, recording, 'FILE_WRITE_FAILED', err);
 			});
 			
 		}
@@ -283,7 +354,7 @@ io.on('connection', socket => {
 			fs.appendFile('./public/tmp/'+message.room+'/'+message.timedate,
 			'startprbs '+message.deviceNo+' device '+message.devinarray+': '+message.localtime+'\r',
 			function(err){
-				if(err) throw err;
+				if (err) fail(io, recording, 'FILE_WRITE_FAILED', err);
 			});
 		}
 		else if(message.command == 'Finished')
@@ -304,11 +375,14 @@ io.on('connection', socket => {
 			fs.appendFile('./public/tmp/'+message.room+'/'+message.timedate,
 			'stoppedprbs '+message.deviceNo+' device '+message.devinarray+': '+message.localtime+'\r',
 			function(err){
-				if(err) throw err;
+				if (err) fail(io, recording, 'FILE_WRITE_FAILED', err);
 			});
 		}
 		else if(message.command == 'Stop')
 		{
+            recording.stopping = true;
+            clearTimeout(recording.deadline);
+            recording.deadline = setTimeout(() => fail(io, recording, 'RECORDING_TIMEOUT'), 30000);
 			console.log("Stop command recieved"+"  with calibrating: "+message.calibrating)
 			io.to(message.room).emit('distanceRecord',{
 				timedate: message.timedate,
@@ -322,29 +396,34 @@ io.on('connection', socket => {
 		{
 			const settings = roomAcoustics.get(message.room);
             if (settings) {
-                settings.recording = { timedate: message.timedate, temperatureC: settings.temperatureC };
+                if (message.calibrating && io.sockets.adapter.rooms.get(message.room).size < 2) {
+                    return report(io, socket.id, 'INSUFFICIENT_DEVICES', {
+                        fatal: true, room: message.room, timedate: message.timedate
+                    });
+                }
+                if (recording && !recording.failed && !recording.complete) {
+                    return report(io, socket.id, 'ROOM_BUSY', { timedate: message.timedate, fatal: true });
+                }
+                delete roomProcessingPromises[message.room];
+                settings.recording = { room: message.room, timedate: message.timedate,
+                    temperatureC: settings.temperatureC, acoustics: new Map() };
             }
-            console.log("Start command recieved"+"  with calibrating: "+message.calibrating)
-			io.to(message.room).emit('distanceRecord',{
-				timedate: message.timedate,
-				command: 'Start',
-				room: message.room,
-				master: message.master,
-				calibrating: message.calibrating
-			});
-			fs.mkdir('./public/tmp/'+message.room, {recursive: true}, (err) => {
-				if (err) {
-					console.error('Error creating directory:', err);
-				} else {
-					console.log('Directory created successfully or already exists.');
-					fs.appendFile('./public/tmp/'+message.room+'/'+message.timedate,
-					'numberdevices '+message.numDevices+'\r',
-					function(err){
-						if(err) throw err;
-					});
-				}
-			});
-		}
+            const active = settings.recording;
+            active.writes = new Set();
+            active.started = new Set();
+            active.deadline = setTimeout(() => fail(io, active, 'RECORDING_TIMEOUT'), 30000);
+            const dir = path.join(__dirname, 'public', 'tmp', message.room);
+            fs.promises.mkdir(dir, { recursive: true })
+                .then(() => fs.promises.writeFile(path.join(dir, message.timedate),
+                    'numberdevices ' + message.numDevices + '\r', { flag: 'wx' }))
+                .then(() => {
+                    if (!active.failed) io.to(message.room).emit('distanceRecord', {
+                        timedate: message.timedate, command: 'Start', room: message.room,
+                        master: message.master, calibrating: message.calibrating
+                    });
+                })
+                .catch(error => fail(io, active, 'FILE_WRITE_FAILED', error));
+        }
 		else if(message.command == 'Stopped')
 		{
 			console.log("Stopped received by: "+socket.id+"  with calibrating: "+message.calibrating)
@@ -352,7 +431,7 @@ io.on('connection', socket => {
 			fs.appendFile('./public/tmp/'+message.room+'/'+message.timedate,
 			'stoppedrecord '+message.devinarray+': '+message.localtime+'\r',
 			function(err){
-				if(err) throw err;
+				if (err) fail(io, recording, 'FILE_WRITE_FAILED', err);
 			});
 			io.to(message.master).emit('distanceRecord',{
 				timedate: message.timedate,
@@ -396,7 +475,7 @@ io.on('connection', socket => {
 			fs.appendFile('./public/tmp/'+message.room+'/'+message.timedate,
 			'endedPRBS '+message.devinarray+': '+message.localtime+'\r',
 			function(err){
-				if(err) throw err;
+				if (err) fail(io, recording, 'FILE_WRITE_FAILED', err);
 			});
 			io.to(message.master).emit('distanceRecord',{
 				timedate: message.timedate,
@@ -408,6 +487,7 @@ io.on('connection', socket => {
 		}
 		else if(message.command == 'Sync')
 		{
+            clearTimeout(recording.deadline);
 			console.log("Received Sync Command");
 			// Retrieve list of devices in the room
 			const clientsInRoom = io.sockets.adapter.rooms.get(message.room);
@@ -421,14 +501,8 @@ io.on('connection', socket => {
 			const settings = roomAcoustics.get(message.room);
             const temperatureC = settings?.recording && settings.recording.timedate === message.timedate
                 ? settings.recording.temperatureC : (settings?.temperatureC ?? 20);
-            const acousticsByDevice = new Map();
-			for (const id of deviceList) {
-				const recording = io.sockets.sockets.get(id)?.data.recording;
-				if (recording?.room === message.room && recording.timedate === message.timedate) {
-					acousticsByDevice.set(recording.device, { separationMm: recording.separationMm });
-				}
-			}
-			const snapshotAcoustics = [];
+            const acousticsByDevice = recording.acoustics;
+            const snapshotAcoustics = [];
 
 			deviceList.forEach((deviceId, index) => {
 				const devNum = index + 1;
@@ -436,13 +510,20 @@ io.on('connection', socket => {
 				const snapshotFile = path.join(roomDir, `${message.timedate}_${devNum}_snapshot.pcm`);
 				if (fs.existsSync(sourceFile)) {
 					// Copy to same directory with a new suffix
-					fs.copyFileSync(sourceFile, snapshotFile);
+                    try {
+                        fs.copyFileSync(sourceFile, snapshotFile);
+                    } catch (error) {
+                        fail(io, recording, 'FILE_WRITE_FAILED', error);
+                        return;
+                    }
 					snapshotPaths.push(snapshotFile);
 					snapshotAcoustics.push(acousticsByDevice.get(devNum) || null);
 				}
 			});
 
 			//Run python script to determine synchronisation of audio channels
+            if (recording.failed) return;
+            if (snapshotPaths.length !== deviceList.length) return fail(io, recording, 'MISSING_AUDIO');
 			roomProcessingPromises[message.room] = new Promise((resolve, reject) => {
 				let scriptArgs = [message.room, path.join(roomDir, message.timedate)];
 				// Add the snapshot files as arguments for Python script
@@ -467,23 +548,39 @@ io.on('connection', socket => {
 				// Capture error messages from the Python script
 				pyshell.on('stderr', function (stderrMessage) {
 					console.error('Python stderr:', stderrMessage);
-					io.to(message.master).emit('distanceRecord', {
-						timedate: message.timedate,
-						command: 'ReadyForSync',
-						room: message.room,
-						master: message.master,
-						calibrating: message.calibrating
-					});
+
 				});
 				// Handle when the script finishes
-				pyshell.on('close', function () {
-					console.log('Python script finished.');
+                onPythonResult(pyshell, recording, scriptArgs[1] + '_sync', 'DETECTION_FAILED',
+                    (code, error) => {
+                        fail(io, recording, code, error);
+                        reject(error || new Error(code));
+                    }, () => {
+                    if (message.calibrating == 1) {
+                        recording.complete = true;
+                        clearTimeout(recording.deadline);
+                        if (!recording.stopping) {
+                            io.to(message.room).emit('distanceRecord', {
+                                timedate: message.timedate, command: 'Stop', room: message.room,
+                                master: message.master, calibrating: 1
+                            });
+                        }
+                    } else if (recording.stopping && !recording.syncRequested) {
+                        recording.deadline = setTimeout(() => fail(io, recording, 'RECORDING_TIMEOUT'), 30000);
+                    }
+                    io.to(message.master).emit('distanceRecord', {
+                        timedate: message.timedate, command: 'ReadyForSync', room: message.room,
+                        master: message.master, calibrating: message.calibrating
+                    });
 					if(message.calibrating == 1)
 					{
 						// If localising mic array with no audio recording.
 						if(!local_deploy)
 						{	const zipFileName = `${message.timedate}_sync.zip`;
 							const absoluteZipPath = path.join(__dirname, 'public','tmp',message.room,message.timedate+'_sync');
+                            let attempts = 0;
+                            const maxAttempts = 10;
+                            const retryDelay = 500;
 							// If cloud-hosted, send the download file.
 							const checkFileAndSendLink = () => {
 								fs.access(absoluteZipPath, fs.constants.F_OK, (err) => {
@@ -510,9 +607,9 @@ io.on('connection', socket => {
 										// Max attempts reached, file never appeared.
 										console.error(`Gave up waiting for file: ${absoluteZipPath}. It never appeared.`);
 										// --- NOTIFY THE CLIENT OF THE FAILURE ---
-										io.to(message.master).emit('customError', {
-											message: `Processing failed: The server could not create the download file for ${zipFileName}.`
-										});
+										report(io, message.master, 'DOWNLOAD_FAILED', {
+                                        timedate: message.timedate, room: message.room, fatal: true
+                                    });
 										// Clean up the promise tracker
 										delete roomProcessingPromises[message.room];
 									}
@@ -531,16 +628,13 @@ io.on('connection', socket => {
 						calibrating: message.calibrating
 					});
 				});
-				// Handle errors
-				pyshell.on('error', function (error) {
-					console.error('Python error:', error);
-					io.to(message.master).emit('customError', {
-						timedate: message.timedate,
-						message: `Peak detection script failed: ${error.message}`,
-                		errorDetails: error.stack
-					});
-				});
-			});
+            });
+            // Attach immediately, even when SyncAudio has not arrived yet.
+            roomProcessingPromises[message.room].catch(error => fail(io, recording, 'DETECTION_FAILED', error));
+            if (recording.pendingSync) {
+                recording.pendingSync();
+                recording.pendingSync = null;
+            }
 		}
 		else if(message.command == 'SyncAudio')
 		{	
@@ -566,6 +660,7 @@ io.on('connection', socket => {
 					mode: 'text',
 					pythonOptions: ['-u'], // get print results in real-time
 					args: scriptArgs,
+                    env: archiveEnvironment(recording, scriptArgs.length - 2)
 				};
 				
 				const pythonScript = 'SyncAudio.py';
@@ -580,18 +675,9 @@ io.on('connection', socket => {
 					console.error('Python stderr:', stderrMessage);
 					
 				});
-				// Handle errors
-				pyshell.on('error', function (error) {
-					console.error('Python error:', error);
-					io.to(message.master).emit('customError', {
-						timedate: message.timedate,
-						command: 'SyncFailed',
-						message: `Synchronisation script failed: ${error.message}`,
-                		errorDetails: error.stack
-					});
-				});
-				// Handle when the script finishes
-				pyshell.on('close', function () {
+                onPythonResult(pyshell, recording, scriptArgs[1] + '.zip', 'SYNC_FAILED',
+                    (code, error) => fail(io, recording, code, error), () => {
+                    recording.complete = true;
 					console.log('Python script finished. Preparing download link.');
 					//Absolute path of zip file to check existance
 					const zipFileName = `${message.timedate}_sync.zip`;
@@ -626,9 +712,9 @@ io.on('connection', socket => {
 								// Max attempts reached, file never appeared.
 								console.error(`Gave up waiting for file: ${absoluteZipPath}. It never appeared.`);
 								// --- NOTIFY THE CLIENT OF THE FAILURE ---
-								io.to(message.master).emit('customError', {
-									message: `Processing failed: The server could not create the download file for ${zipFileName}.`
-								});
+								report(io, message.master, 'DOWNLOAD_FAILED', {
+                                        timedate: message.timedate, room: message.room, fatal: true
+                                    });
 								// Clean up the promise tracker
 								delete roomProcessingPromises[message.room];
 							}
@@ -652,20 +738,20 @@ io.on('connection', socket => {
 			};
 
 			// Check if the sync process for the room is complete
-			if (roomProcessingPromises[message.room]) {
-			console.log(`SyncAudio received for ${message.room}, but Detection is still running. Queuing...`);
-			
-			// Wait for the stored Promise to resolve, then run the next script
-			roomProcessingPromises[message.room]
-				.then(() => runSyncAudioScript())
-				.catch(() => {
-					console.error("Detection failed; not running SyncAudio.");
-					delete roomProcessingPromises[message.room];
-				});
-			} else {
-				// Detection is not running (or already finished), run immediately
-				runSyncAudioScript();
-			}
+            const afterDetection = () => {
+                roomProcessingPromises[message.room].then(() => {
+                    if (recording.failed) return;
+                    try {
+                        runSyncAudioScript();
+                    } catch (error) {
+                        fail(io, recording, 'SYNC_FAILED', error);
+                    }
+                }).catch(error => fail(io, recording, 'DETECTION_FAILED', error));
+            };
+            if (recording.syncRequested) return;
+            recording.syncRequested = true;
+            if (roomProcessingPromises[message.room]) afterDetection();
+            else recording.pendingSync = afterDetection;
 		}
 		else if(message.command == 'download')
 		{
@@ -690,6 +776,7 @@ io.on('connection', socket => {
 					mode: 'text',
 					pythonOptions: ['-u'], // get print results in real-time
 					args: scriptArgs,
+                    env: archiveEnvironment(recording, scriptArgs.length - 2)
 				};
 				
 				const pythonScript = 'PackAudio.py';
@@ -704,13 +791,9 @@ io.on('connection', socket => {
 					console.error('Python stderr:', stderrMessage);
 				});
 
-				// Handle errors
-				pyshell.on('error', function (error) {
-					console.error('Python error:', error);
-				});
-
-				// Handle when the script finishes
-				pyshell.on('close', function () {
+                onPythonResult(pyshell, recording, scriptArgs[1] + '.zip', 'DOWNLOAD_FAILED',
+                    (code, error) => fail(io, recording, code, error), () => {
+                    recording.complete = true;
 					console.log('Python script finished. Preparing download link.');
 					//Absolute path of zip file to check existance
 					const zipFileName = `${message.timedate}.zip`;
@@ -745,9 +828,9 @@ io.on('connection', socket => {
 								// Max attempts reached, file never appeared.
 								console.error(`Gave up waiting for file: ${absoluteZipPath}. It never appeared.`);
 								// --- NOTIFY THE CLIENT OF THE FAILURE ---
-								io.to(message.master).emit('customError', {
-									message: `Processing failed: The server could not create the download file for ${zipFileName}.`
-								});
+								report(io, message.master, 'DOWNLOAD_FAILED', {
+                                        timedate: message.timedate, room: message.room, fatal: true
+                                    });
 								// Clean up the promise tracker
 								delete roomProcessingPromises[message.room];
 							}
@@ -771,9 +854,9 @@ io.on('connection', socket => {
 			};
 			runPackAudioScript();
 		}
-	});
-	
-	//Data for phones that support unprocessed audio data
+    }
+
+    //Data for phones that support unprocessed audio data
 	socket.on('audio_support', function(message)
 	{
 		console.log(`Device: ${message.device}`)
@@ -782,7 +865,7 @@ io.on('connection', socket => {
 		fs.appendFile('./supported_devices',
 			'Manufacturer: '+message.manufacturer+'\r'+'Device: '+message.device+'\r'+'Unprocessed audio supported: '+message.audio_source_unprocessed_supported+'\r-------------------------\r',
 			function(err){
-				if(err) throw err;
+				if (err) console.error('Could not log audio support', err);
 			});
 	});
 });
@@ -956,19 +1039,16 @@ function deleteRoomFolder(roomId) {
     });
 }
 
-function writeToPcmFile(filepath, data, position) {
-    // Check if file exists; if not, create it.
-    if (!fs.existsSync(filepath)) {
-        fs.writeFileSync(filepath, ""); 
+async function writeToPcmFile(filepath, audio, position) {
+    const data = Buffer.from(audio, 'base64');
+    if (!Number.isSafeInteger(position) || position < 0) throw new Error('Invalid PCM offset');
+    const file = await fs.promises.open(filepath, fs.constants.O_RDWR | fs.constants.O_CREAT);
+    try {
+        const { bytesWritten } = await file.write(data, 0, data.length, position);
+        if (bytesWritten !== data.length) throw new Error('Incomplete PCM write');
+    } finally {
+        await file.close();
     }
-    fs.open(filepath, 'r+', (err, fd) => {
-        if (err) return console.error("File open error:", err);   
-        // Write the audio chunk at the exact byte position
-        fs.write(fd, data, 0, data.length, position, (writeErr) => {
-            if (writeErr) console.error("Write error:", writeErr);
-            fs.close(fd, () => {});
-        });
-    });
 }
 
 server.listen(PORT, () => {

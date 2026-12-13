@@ -12,7 +12,7 @@ Optional environment variables:
     SYNCRECORD_MAX_DISTANCE_MM: independently specified upper ranging bound.
     SYNCRECORD_DEBUG: set to 1 for full peak diagnostics and tracebacks.
 
-The targeted fallback permits a 15-sample deviation in the final peak of one uniquely recoverable triplet; broader experimental validation is pending.
+The targeted fallback permits a deviation of up to 15 samples in either gap, with the other within 2 samples, of one uniquely recoverable triplet.
 """
 import argparse
 import csv
@@ -301,11 +301,11 @@ def find_additional_groups_near_valid_groups(corr_data, valid_groups, window_siz
 
 def recover_one_missing_triplet(initial_peaks, accepted_groups, expected_count,
                                 spacing=765, strict_tolerance=2,
-                                last_peak_tolerance=15):
+                                recovery_tolerance=15):
     """Recover one uniquely identifiable missing group.
 
-    Retain strict spacing for the first two maxima, which include the middle peak used in ranging.
-    Permit a larger discrepancy in the last maximum only. Never replace accepted groups or invent peaks.
+    Either gap may use the wider tolerance if the other stays within strict tolerance.
+    Does not replace accepted groups or invent peaks.
     """
     if len(accepted_groups) != expected_count - 1:
         return None
@@ -313,9 +313,8 @@ def recover_one_missing_triplet(initial_peaks, accepted_groups, expected_count,
     remaining = sorted({int(p) for p in initial_peaks} - used)
     candidates = []
     for a, b, c in combinations(remaining, 3):
-        if abs(b-a-spacing) > strict_tolerance:
-            continue
-        if abs(c-b-spacing) > last_peak_tolerance:
+        errors = (abs(b - a - spacing), abs(c - b - spacing))
+        if max(errors) > recovery_tolerance or min(errors) > strict_tolerance:
             continue
         if any(not (c < min(g) or a > max(g)) for g in accepted_groups):
             continue
@@ -397,7 +396,7 @@ def detect_groups(corr, expected, recording):
                 groups = [earliest if g == closest else g for g in groups]
     recovered = recover_one_missing_triplet(
         initial, groups, expected, spacing=SPACING,
-        strict_tolerance=PEAK_TOLERANCE, last_peak_tolerance=RECOVERY_TOLERANCE)
+        strict_tolerance=PEAK_TOLERANCE, recovery_tolerance=RECOVERY_TOLERANCE)
     if recovered is not None:
         groups.append(recovered)
         groups.sort(key=lambda g:g[0])

@@ -51,7 +51,10 @@ keywords:
   - Android
   - ad-hoc microphone array
   - PRBS; audio localisation
+  - acoustic ranging
+  - time synchronisation
+  - multichannel recording
 license: MIT
 commit: 5329062c06256b1688d7061a46197c1e41fb94dd
-version: 1.0.0
-date-released: '2026-05-25'
+version: 1.2.0
+date-released: '2026-12-15'

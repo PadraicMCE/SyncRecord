@@ -35,7 +35,7 @@ RECOVERY_TOLERANCE = 15
 WINDOW_SIZE = 255
 MASK_RADIUS = 755
 SAMPLE_RATE = 48000
-SOUND_SPEED = 343
+SOUND_SPEED = 331.3 # Propagation speed of sound at zero degrees C.
 DEFAULT_SM_DISTANCE_MM = 32
 ACOUSTICS = json.loads(os.environ.get("SYNCRECORD_ACOUSTICS", "[]"))
 
@@ -47,7 +47,7 @@ def device_settings(index):
 
 # One room temperature for all PCM channels, normalized to 343 m/s at 20 C.
 ROOM_TEMPERATURE_C = float(os.environ.get("SYNCRECORD_TEMPERATURE_C", "20"))
-ROOM_SOUND_SPEED = SOUND_SPEED * ((ROOM_TEMPERATURE_C + 273.15) / 293.15) ** 0.5
+ROOM_SOUND_SPEED = SOUND_SPEED * (1+(ROOM_TEMPERATURE_C / 273.15)) ** 0.5
 
 
 def separation_mm(receiver):

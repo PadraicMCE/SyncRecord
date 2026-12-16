@@ -593,7 +593,7 @@ io.on('connection', socket => {
 										console.log(`Sending 'DownloadReady' to master. URL: ${fullDownloadUrl}`);
 										// --- SEND THE EVENT ---
 										io.to(message.master).emit('DownloadReady', {
-											timedate: message.timedate, // Used as part of the filename on the client
+											timedate: `${message.timedate}_sync.json`, // Used as part of the filename on the client
 											downloadLink: fullDownloadUrl, // The key the client expects
 										});
 										// Clean up the promise tracker

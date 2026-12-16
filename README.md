@@ -81,11 +81,11 @@ The default cloud address in the app is `https://syncrecord.eu:3000`; availabili
 
 Enter the physical separation between the speaker and microphone actually used by each phone. The 32 mm default corresponds to the OnePlus 6 test configuration; it is not a universal smartphone dimension. The separation is used to correct the self-emission propagation delay, while the temperature is used to estimate the propagation speed of sound (see Section 3).
 
-The app saves these preferences locally. Use a measured room temperature and configure the devices before starting. The server associates the settings with the recording and passes them in input-file order to the Python processing scripts.
+The app saves these preferences locally. Use a measured room temperature and configure the devices before starting. The server associates the settings with the recording and passes them as input arguments to the Python processing scripts.
 
 ### Start a session
 
-1. On the master device, select **Create Array** and share the four-character array UID.
+1. On the master device, select **Create Array**. This will generate a unique ID (UID) for the recording session.
 2. On the other devices, select **Join Array** and enter that UID. Devices receive numerical identifiers.
 3. Choose a mode on the master device:
 
@@ -95,7 +95,7 @@ The app saves these preferences locally. Use a measured room temperature and con
 
    <img src="./images/Slave_Join.png" alt="Join an array" width="20%"> <img src="./images/Slave_Screen.png" alt="Participant view" width="20%"> <img src="./images/Master_Screen.png" alt="Master recording modes" width="20%">
 
-4. Keep devices stationary during acoustic ranging, maintain audible paths between devices, and wait for the synchronisation signals to complete. In the two recording modes, stop the recording on the master device.
+4. Keep devices stationary during acoustic ranging, maintain audible paths between devices, and wait for the synchronisation signals to complete - This is about 1 second after the last device has emitted it's audible SBS. In the two recording modes, stop the recording on the master device.
 5. Retrieve the result. In cloud mode the app receives a temporary download link; in local mode inspect the server's `public/tmp/<UID>/` directory. When using Docker, this path is inside the container unless mounted.
 
 If a device disconnects, a signal cannot be detected, a recording is missing, or processing times out, check the displayed error, correct the conditions and retry.
@@ -109,7 +109,7 @@ If a device disconnects, a signal cannot be detected, a recording is missing, or
 - User-defined device-specific speaker-to-microphone separation and room-wide temperature.
 - Failure reporting.
 - Aligned mono WAV and PCM files, originals and recording metadata in ZIP archives.
-- Open-source Kotlin, JavaScript and Python implementation (MIT).
+- Open-source Kotlin, JavaScript and Python implementation (MIT License).
 
 ## 3. System architecture
 
@@ -130,7 +130,7 @@ The detector initially selects three candidate correlation peaks per expected SB
 The room temperature controls the speed-of-sound model:
 
 ```text
-c(T) = 343 * sqrt((T + 273.15) / 293.15)  m/s
+c(T) = 331.3 * sqrt(1+(T / 293.15))  m/s
 self_lag_i = separationMm_i * 48 / c(T)  samples
 ```
 
@@ -207,7 +207,7 @@ Rebuild after changes to the deployment configuration. Cloud downloads use the c
 
 | Mode | Output |
 |---|---|
-| Localise Array Devices | Detection JSON (`<recording>_sync`) |
+| Localise Array Devices | Detection JSON (`<recording>_sync.JSON`) |
 | Synchronised Recording | `<recording>_sync.zip` |
 | Unsynchronised Recording | `<recording>.zip` |
 
@@ -365,4 +365,4 @@ Include device model(s), Android version, client and server revision, deployment
 
 Use [CITATION.cff](CITATION.cff) for citation metadata and cite the version-specific Zenodo DOI associated with the software release used. The existing [Zenodo concept DOI](https://doi.org/10.5281/zenodo.20383165) links the series of archived versions; it is not a substitute for identifying an exact archived revision.
 
-The software is released under the [MIT Licence](LICENSE).
+The software is released under the [MIT License](LICENSE).
